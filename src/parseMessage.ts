@@ -1,10 +1,11 @@
-import type { ContractRow } from "./contractData";
+import { passportField, signerFields, type ContractRow } from "./contractData";
+import { customerType, documentKind, normalizeExecutorType, requiresPassport, selectTemplate } from "./templates";
 
 function digits(value: string): string {
   return value.replace(/\D/g, "");
 }
 
-function parsePrice(raw: string): string {
+export function parsePrice(raw: string): string {
   const cleaned = raw.replace(/[₽\s]/g, "").replace(",", ".");
   if (/^\d{1,3}(\.\d{3})+$/.test(cleaned)) return cleaned.replace(/\./g, "");
   return cleaned;
@@ -31,10 +32,34 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const KNOWN_LABEL = /^(формат|проект|данные|кто принимает|ндс|налогообложение|исполнитель|инн|огрнип|адрес|юридический адрес|расч[её]тный сч[её]т|номер сч[её]та|банк|бик|корр|контакты|тел|электронная почта|e-mail|email|публикация|дата|сумма|стоимость)/i;
+const KNOWN_LABEL = /^(формат|тип документа|вид документа|тип заказчика|тип исполнителя|проект|данные|кто принимает|кто передаёт|ндс|налогообложение|исполнитель|инн|огрн|кпп|паспорт|адрес|юридический адрес|расч[её]тный сч[её]т|номер|название банка|банк|бик|корр|[рк]\/с|контакты|тел|электронная почта|e-mail|email|мессенджер|публикация|дата|срок размещения|сумма|стоимость|канал|ссылка на канал|клиент|должность подписанта|представитель исполнителя|основание полномочий)/i;
+const PARTY_PREFIX = /^(ИП|Индивидуальный предприниматель|ООО|ЮЛ|Общество с ограниченной ответственностью|СЗ|Самозанят(?:ый|ая))(?=\s|[«"]|$)/i;
 
-export function parseContractMessage(text: string): ContractRow {
-  const normalized = text.replace(/ /g, " ").replace(/–/g, "-");
+function typeFromName(name: string): string {
+  const prefix = PARTY_PREFIX.exec(name)?.[1];
+  return prefix ? normalizeExecutorType(prefix.replace(/^индивидуальный предприниматель$/i, "ИП").replace(/^общество с ограниченной ответственностью$/i, "ООО")) : "";
+}
+
+export function parseVat(raw: string, type: string): string {
+  if (!raw) return "";
+  if (/НПД/i.test(raw)) return "НДС не облагается (НПД)";
+  if (/не облагается|без НДС|^нет$/i.test(raw)) return type === "СЗ" && !/УСН/i.test(raw) ? "НДС не облагается (НПД)" : "НДС не облагается (УСН)";
+  const rate = raw.match(/(\d+(?:[,.]\d+)?)\s*%/);
+  if (rate) return `Включая НДС ${rate[1]}%`;
+  if (/облагается НДС|включа(?:я|ет) НДС/i.test(raw)) return "Включая НДС";
+  if (/УСН/i.test(raw)) return "НДС не облагается (УСН)";
+  return raw;
+}
+
+export function todayInMoscow(): string {
+  return new Intl.DateTimeFormat("ru-RU", {
+    timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", year: "numeric",
+  }).format(new Date());
+}
+
+export function parseContractMessage(text: string, selection?: ContractRow): ContractRow {
+  const template = selection && selectTemplate(selection);
+  const normalized = text.replace(/\u00a0/g, " ").replace(/–/g, "-");
   const lines = normalized.split("\n").map((l) => l.trim().replace(/\s+/g, " "));
   const row: ContractRow = {};
 
@@ -59,36 +84,36 @@ export function parseContractMessage(text: string): ContractRow {
   const valueFor = (...labels: string[]): string =>
     labels.map((l) => valueStrict(l).value).find((v) => v) ?? "";
 
-  const formatLine = lines.find((l) => /формат\s*-/i.test(l)) ?? "";
-  if (/без маркировки/i.test(formatLine)) row["Маркировка"] = "Нет";
-  else if (/с маркировкой/i.test(formatLine)) row["Маркировка"] = "Да";
-
-  const executorIdx = lines.findIndex((l) => /исполнитель\s*[-:]/i.test(l));
-  if (executorIdx !== -1) {
-    const afterExecutor = lines.slice(executorIdx + 1).find((l) => l.length > 0) ?? "";
-    const typeSource = `${lines[executorIdx]}\n${afterExecutor}`;
-    if (/(?:^|\s)(СЗ|Самозанят\w*)(?:\s|$)/i.test(typeSource)) row["Тип исполнителя"] = "Самозанятый";
-    else if (/(?:^|\s)ИП(?:\s|$)/i.test(typeSource)) row["Тип исполнителя"] = "ИП";
-    const hasTypeInline = /(?:^|\s)(ИП|СЗ|Самозанят\w*)(?:\s|$)/i.test(lines[executorIdx]);
-    const inlineName = hasTypeInline
-      ? lines[executorIdx].replace(/.*(?:^|\s)(ИП|СЗ|Самозанят\w*)(?:\s+|$)/i, "").trim()
-      : "";
-    let nameLine = inlineName || afterExecutor;
-    if (nameLine && row["Тип исполнителя"] === "ИП" && !/^(ИП|Индивидуальный предприниматель)\s/i.test(nameLine)) {
-      nameLine = `ИП ${nameLine}`;
-    }
-    if (nameLine && row["Тип исполнителя"] === "Самозанятый") {
-      nameLine = nameLine.replace(/^(СЗ|Самозанят\w*)\s+/i, "");
-    }
-    if (nameLine) {
-      row["Исполнитель (полное название)"] = nameLine;
-      row["Исполнитель (кратко)"] = shortName(nameLine);
-    }
+  const format = valueLoose("Формат").value || valueLoose("Тип документа").value;
+  if (/без маркировки|натив/i.test(format)) row["Маркировка"] = "Нет";
+  else if (/с маркировкой|рекламн/i.test(format)) row["Маркировка"] = "Да";
+  if (selection) {
+    for (const field of [documentKind, customerType]) row[field] = valueLoose(field).value;
   }
+
+  const executor = valueStrict("Исполнитель");
+  let name = (valueFor("Исполнитель (полное название)") || executor.value).replace(/^ИП\s+(?=Индивидуальный предприниматель\s)/i, "");
+  let inferredType = typeFromName(name);
+  if (name && PARTY_PREFIX.exec(name)?.[0] === name) {
+    name = lines.slice(executor.lineIdx + 1).find(Boolean) ?? "";
+    if (KNOWN_LABEL.test(name) || PARTY_PREFIX.exec(name)?.[0] === name) name = "";
+    inferredType = typeFromName(name) || inferredType;
+  }
+  const declaredType = valueLoose("Тип исполнителя").value;
+  const type = inferredType || (declaredType && normalizeExecutorType(declaredType)) || normalizeExecutorType(selection?.["Тип исполнителя"] ?? "");
+  if (type) row["Тип исполнителя"] = !selection && type === "СЗ" ? "Самозанятый" : type;
+  if (name) {
+    if (type === "ИП" && !typeFromName(name)) name = `ИП ${name}`;
+    if (type === "СЗ") name = name.replace(PARTY_PREFIX, "").trim();
+    row["Исполнитель (полное название)"] = name;
+    if (type !== "ООО") row["Исполнитель (кратко)"] = shortName(name.replace(PARTY_PREFIX, ""));
+  }
+  const signature = valueFor("Исполнитель (кратко)", "ФИО подписанта (кратко)");
+  if (signature) row["Исполнитель (кратко)"] = signature;
 
   // адрес может занимать несколько строк: продолжаем, пока не встретится метка или пустая строка
   const extractAddress = (): string => {
-    const labelPatterns = [/^юридический адрес\s*(?::|-|—)?\s*(.*)$/i, /^адрес\s+(.+)$/i, /^адрес\s*(?::|-|—)\s*(.*)$/i, /^данные исполнителя\s*[-:]?\s*(.*)$/i];
+    const labelPatterns = [/^адрес исполнителя\s*(?::|-|—)?\s*(.*)$/i, /^юридический адрес(?!\s+банка)\s*(?::|-|—)?\s*(.*)$/i, /^адрес\s*(?::|-|—)\s*(.*)$/i, /^адрес\s+(.+)$/i, /^данные исполнителя\s*[-:]?\s*(.*)$/i];
     let startIdx = -1;
     let value = "";
     for (const pattern of labelPatterns) {
@@ -115,19 +140,25 @@ export function parseContractMessage(text: string): ContractRow {
   };
 
   row["Расчётный счёт"] = digits(valueFor("Расчётный счёт", "Расчетный счет", "Номер счета", "Номер счёта", "р/с"));
-  row["Банк исполнителя"] = (valueFor("Название банка") || valueLoose("Банк").value).replace(/"([^"]*)"/, "«$1»");
+  row["Банк исполнителя"] = (valueFor("Банк исполнителя", "Название банка") || valueLoose("Банк").value).replace(/"([^"]*)"/, "«$1»");
   row["БИК"] = digits(valueFor("БИК"));
   row["Корр. счёт"] = digits(valueFor("Корр. счёт", "Корр. счет", "Корреспондентский счёт", "Корреспондентский счет", "к/с"));
-  row["ИНН исполнителя"] = digits(valueFor("ИНН"));
-  row["ОГРНИП исполнителя"] = digits(valueFor("ОГРНИП"));
+  row["ИНН исполнителя"] = digits(valueFor("ИНН исполнителя", "ИНН"));
+  row["ОГРНИП исполнителя"] = digits(valueFor("ОГРНИП исполнителя", "ОГРНИП"));
   row["Адрес исполнителя"] = extractAddress();
+  if (template && !template.legacy) {
+    row["ОГРН исполнителя"] = digits(valueFor("ОГРН исполнителя", "ОГРН"));
+    row["КПП исполнителя"] = digits(valueFor("КПП исполнителя", "КПП"));
+    row["ИНН банка исполнителя"] = digits(valueFor("ИНН банка исполнителя", "ИНН банка"));
+    for (const field of signerFields) row[field] = valueFor(field);
+    if (requiresPassport(selection, template)) row[passportField] = valueFor(passportField, "Паспорт", "Паспорт гражданина РФ");
+  }
 
-  const project = normalized.match(/Проект\s*[-:]\s*(.+)/i);
-  if (project) row["Проект"] = project[1].trim();
+  const project = valueFor("Проект");
+  if (project) row["Проект"] = project;
 
-  const client = normalized.match(/Данные клиента\s*[-:]\s*(.+)/i);
-  if (client) {
-    const full = client[1].trim();
+  const full = valueFor("Клиент (полное название)", "Данные клиента");
+  if (full) {
     row["Клиент (полное название)"] = full;
     row["Клиент (краткое название)"] = full
       .replace(/Общество с ограниченной ответственностью/i, "ООО")
@@ -135,20 +166,24 @@ export function parseContractMessage(text: string): ContractRow {
       .replace(/Индивидуальный предприниматель/i, "ИП");
   }
 
-  const ordLine = lines.find((l) => /обязанность.*ОРД/i.test(l));
-  if (ordLine) {
-    const ordValue = ordLine.replace(/.*ОРД\s*[-:]?\s*/i, "").trim();
-    row["Кто передаёт данные в ОРД"] = /мы|исполнитель/i.test(ordValue) ? "Исполнитель" : "Заказчик";
-  }
+  const clientShort = valueFor("Клиент (краткое название)");
+  if (clientShort) row["Клиент (краткое название)"] = clientShort;
+  row["ИНН клиента"] = digits(valueFor("ИНН клиента"));
+  row["ОГРН клиента"] = digits(valueFor("ОГРН клиента"));
 
-  const channelUrlIdx = lines.findIndex((l) => /t\.me\//i.test(l));
+  const ordLine = lines.find((l) => /обязанность.*ОРД/i.test(l));
+  const ordValue = valueFor("Кто передаёт данные в ОРД") || ordLine?.replace(/.*ОРД\s*[-:]?\s*/i, "").trim();
+  row["Кто передаёт данные в ОРД"] = !ordValue || /заказчик/i.test(ordValue) ? "Заказчик"
+    : /мы|исполнитель/i.test(ordValue) ? "Исполнитель" : ordValue;
+
+  const channelUrlIdx = lines.findIndex((l) => /t\.me\//i.test(l) && !/^мессенджер/i.test(l));
   if (channelUrlIdx !== -1) {
     const urlMatch = lines[channelUrlIdx].match(/(https?:\/\/t\.me\/\S+|t\.me\/\S+)/i);
     row["Ссылка на канал"] = urlMatch?.[1] ?? "";
     const isNameCandidate = (l: string) =>
       l.length > 0
       && !/t\.me\//i.test(l)
-      && !/^(формат|исполнитель|расчётный счёт|расчетный счет|номер сч|название банка|банк|бик|корр|инн|огрнип|окпо|октмо|юридический адрес|адрес|оквэд|дата|стоимость|сумма|принимаем|проект|данные клиента|публикация|ндс|налогообложение|кто принимает|контакты|тел|электронная почта)/i.test(l)
+      && !KNOWN_LABEL.test(l) && !/^(окпо|октмо|оквэд|принимаем)/i.test(l)
       && !/\s-\s/.test(l);
     const sameLine = lines[channelUrlIdx]
       .replace(/(https?:\/\/t\.me\/\S+|t\.me\/\S+)/i, "")
@@ -164,15 +199,22 @@ export function parseContractMessage(text: string): ContractRow {
 
   const placementDate = normalized.match(/Дата публикации\s*[-:]?\s*(?:до\s*)?(\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?)/i);
   if (placementDate) row["Дата публикации"] = parsePlacementDate(placementDate[1]);
-  const priceRaw = valueFor("Стоимость услуг", "Сумма");
+  const namedChannel = valueFor("Канал");
+  if (namedChannel) row["Канал"] = namedChannel;
+  const explicitLink = valueFor("Ссылка на канал");
+  if (explicitLink) row["Ссылка на канал"] = explicitLink;
+
+  const priceRaw = valueFor("Стоимость услуг", "Сумма", "Стоимость");
   if (priceRaw) row["Стоимость"] = parsePrice(priceRaw);
 
-  const labeledEmail = valueFor("e-mail", "email", "Почта") || valueLoose("Электронная почта").value;
+  const messenger = valueFor("Мессенджер исполнителя", "Мессенджер");
+  if (messenger) row["Мессенджер исполнителя"] = messenger;
+  const labeledEmail = valueFor("E-mail исполнителя", "e-mail", "email", "Почта") || valueLoose("Электронная почта").value;
   if (labeledEmail) row["E-mail исполнителя"] = labeledEmail;
   const emailLine = lines.find((l) => /^[\w.+-]+@[\w-]+\.[\w.]+$/.test(l));
   if (emailLine && !row["E-mail исполнителя"]) row["E-mail исполнителя"] = emailLine;
 
-  const labeledPhone = valueFor("Тел.", "Телефон") || valueLoose("Телефон").value;
+  const labeledPhone = valueFor("Телефон исполнителя", "Тел.", "Телефон") || valueLoose("Телефон").value;
   if (labeledPhone) row["Телефон исполнителя"] = labeledPhone;
   const phoneLine = lines.find((l) => /^\+\d[\d\s()-]{9,}$/.test(l));
   if (phoneLine && !row["Телефон исполнителя"]) row["Телефон исполнителя"] = phoneLine;
@@ -184,26 +226,22 @@ export function parseContractMessage(text: string): ContractRow {
     if (addressLine) row["Адрес исполнителя"] = addressLine;
   }
 
-  const vatPercentMatch = normalized.match(/облагается НДС[,\s]*(?:по ставке\s*)?(\d+)\s*%/i);
-  const ndsValue = valueFor("НДС", "Налогообложение");
-  if (vatPercentMatch) {
-    row["НДС"] = `Включая НДС ${vatPercentMatch[1]}%`;
-  } else if (/облагается НДС/i.test(normalized) && !/не облагается/i.test(normalized)) {
-    row["НДС"] = "Включая НДС";
-  } else if (/НДС не облагается|без НДС|^нет$/i.test(ndsValue || normalized) || row["Тип исполнителя"]) {
-    row["НДС"] = row["Тип исполнителя"] === "Самозанятый"
-      ? "НДС не облагается (НПД)"
-      : "НДС не облагается (УСН)";
-  }
+  const ndsValue = valueFor("НДС", "Налогообложение") || lines.find((line) => /(?:облагается|без|включая) НДС|НДС не облагается/i.test(line)) || "";
+  const vat = parseVat(ndsValue, type);
+  if (vat) row["НДС"] = vat;
+  else if (type === "СЗ") row["НДС"] = "НДС не облагается (НПД)";
+  else if (!selection && type) row["НДС"] = "НДС не облагается (УСН)";
 
-  row["Дата договора"] = new Intl.DateTimeFormat("ru-RU", {
-    timeZone: "Europe/Moscow",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-  }).format(new Date());
-  row["Срок размещения (дней)"] = "30";
-  row["Кто передаёт данные в ОРД"] = row["Кто передаёт данные в ОРД"] || "Заказчик";
+  const today = todayInMoscow();
+  row["Дата договора"] = valueFor("Дата договора") || (template?.kind === "appendix" ? "" : today);
+  row["Номер"] = valueFor("Суффикс номера договора", "Номер");
+  if (template?.kind === "appendix") {
+    row["Номер договора"] = valueFor("Номер договора");
+    row["Номер приложения"] = valueFor("Номер приложения");
+    row["Дата приложения"] = valueFor("Дата приложения") || today;
+  }
+  row["Дата окончания размещения"] = valueFor("Дата окончания размещения");
+  row["Срок размещения (дней)"] = valueFor("Срок размещения (дней)", "Срок размещения") || "30";
   row["Статус"] = "Черновик";
 
   return row;

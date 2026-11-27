@@ -8,20 +8,31 @@ export async function startServer(): Promise<void> {
 
   await bot.api.setMyCommands([
     { command: "new", description: "Сформировать документ" },
-    { command: "generate", description: "Перегенерировать PDF по номеру строки" },
+    { command: "generate", description: "Перегенерировать документ по номеру строки" },
     { command: "cancel", description: "Выйти из создания договора" },
     { command: "start", description: "Список команд и кнопка создания" },
   ]);
   const handleUpdate = config.publicUrl ? webhookCallback(bot, "std/http") : null;
+  let ready = false;
+  if (!handleUpdate) {
+    bot.catch(({ ctx, error }) => {
+      console.error(`Telegram update ${ctx.update.update_id} failed (${error instanceof Error ? error.name : "unknown error"})`);
+    });
+    bot.api.config.use(async (send, method, payload, signal) => {
+      const response = await send(method, payload, signal);
+      if (method === "getUpdates") ready = response.ok;
+      return response;
+    });
+  }
 
   Bun.serve({
-    hostname: "0.0.0.0",
+    hostname: config.httpHost,
     port: config.port,
     async fetch(req) {
       const url = new URL(req.url);
 
       if (url.pathname === "/health") {
-        return Response.json({ ok: true });
+        return Response.json({ ok: ready }, { status: ready ? 200 : 503 });
       }
 
       if (url.pathname === "/generate" && req.method === "POST") {
@@ -47,15 +58,13 @@ export async function startServer(): Promise<void> {
     },
   });
 
-  console.log(`HTTP server on :${config.port}`);
+  console.log(`HTTP server on ${config.httpHost}:${config.port}`);
 
   if (config.publicUrl) {
     await bot.api.setWebhook(`${config.publicUrl}/telegram/webhook`);
-    console.log(`Telegram bot: webhook ${config.publicUrl}/telegram/webhook`);
-  }
-
-  if (!config.publicUrl) {
-    bot.start();
-    console.log("Telegram bot: long polling");
+    ready = true;
+    console.log("Telegram bot: webhook registered");
+  } else {
+    await bot.start({ timeout: 15, onStart: () => console.log("Telegram bot: long polling") });
   }
 }

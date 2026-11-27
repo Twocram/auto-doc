@@ -11,6 +11,7 @@ export const config = {
   spreadsheetId: process.env.SPREADSHEET_ID ?? "",
   sheetName: process.env.SHEET_NAME ?? "Договоры",
   driveFolderId: process.env.DRIVE_FOLDER_ID ?? "",
+  httpHost: process.env.HTTP_HOST ?? "0.0.0.0",
   port: Number(process.env.PORT ?? 3000),
 };
 

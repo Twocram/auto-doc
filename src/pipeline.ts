@@ -1,26 +1,22 @@
-import { renderDocx } from "./generate";
+import { prepareDocument } from "./generate";
 import { createDocInDrive } from "./drive";
 import { readRow, writeResult } from "./sheets";
-import { templateData } from "./contractData";
 
-export async function generateForRow(rowNumber: number): Promise<{ url: string } | { error: string }> {
+export async function generateForRow(rowNumber: number): Promise<{ url: string; privateDocument: boolean } | { error: string }> {
   try {
     const row = await readRow(rowNumber);
-    const templatePath = row["Маркировка"] === "Да" ? "templates/marked.docx" : "templates/unmarked.docx";
-
-    let docx: Buffer;
+    let document: ReturnType<typeof prepareDocument>;
     try {
-      docx = renderDocx(templatePath, row);
+      document = prepareDocument(row);
     } catch (e) {
       const message = (e as Error).message;
       await writeResult(rowNumber, message, "");
       return { error: message };
     }
 
-    const fileName = `Договор ${templateData(row).contractNumber}`;
-    const { url } = await createDocInDrive(docx, fileName);
+    const { url } = await createDocInDrive(document.docx, document.fileName, document.privateDocument);
     await writeResult(rowNumber, "Сгенерирован", url);
-    return { url };
+    return { url, privateDocument: document.privateDocument };
   } catch (e) {
     return { error: (e as Error).message };
   }

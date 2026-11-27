@@ -7,7 +7,8 @@
     "start": "bun run src/index.ts",
     "auth": "bun run src/auth.ts",
     "generate:test": "bun run src/generate.ts",
-    "check:parser": "bun run scripts/check-parser.ts"
+    "check:parser": "bun run scripts/check-parser.ts",
+    "build:apps-script": "bun run scripts/build-apps-script.ts"
   },
   "dependencies": {
     "docxtemplater": "^3.66.0",

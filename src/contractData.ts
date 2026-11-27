@@ -1,3 +1,5 @@
+import { documentKind, documentType, customerType, extraFields, normalizeExecutorType, requiresPassport, selectTemplate, type Template } from "./templates";
+
 export type ContractRow = Record<string, string>;
 
 export const headers = [
@@ -11,7 +13,20 @@ export const headers = [
   "Банк исполнителя", "Расчётный счёт", "Корр. счёт", "БИК",
   "E-mail исполнителя", "Мессенджер исполнителя", "Телефон исполнителя",
   "Статус", "Ссылка на файл",
+  documentType, documentKind, customerType, ...extraFields,
 ] as const;
+
+export const passportField = "Паспорт исполнителя";
+export const signerFields = [
+  "Должность подписанта исполнителя", "Представитель исполнителя (род. падеж)", "Основание полномочий исполнителя",
+] as const;
+const bankFields = ["Банк исполнителя", "Расчётный счёт", "Корр. счёт", "БИК"] as const;
+const contactFields = ["E-mail исполнителя", "Мессенджер исполнителя", "Телефон исполнителя"] as const;
+export const dateFields = ["Дата договора", "Дата приложения", "Дата публикации", "Дата окончания размещения"];
+
+function value(row: ContractRow, field: string): string {
+  return row[field]?.trim() ?? "";
+}
 
 const monthNames = [
   "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -28,9 +43,12 @@ export function formatPhone(raw: string): string {
 
 export function parseDate(value: string): Date {
   const match = value.trim().match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$/);
-  if (!match) throw new Error(`Некорректная дата: "${value}" (ожидается ДД.ММ.ГГГГ)`);
-  const [, d, m, y] = match;
-  return new Date(Number(y), Number(m) - 1, Number(d));
+  if (match) {
+    const [, d, m, y] = match.map(Number);
+    const date = new Date(y, m - 1, d);
+    if (date.getFullYear() === y && date.getMonth() === m - 1 && date.getDate() === d) return date;
+  }
+  throw new Error(`Некорректная дата: «${value}» (ожидается ДД.ММ.ГГГГ)`);
 }
 
 export function formatDate(date: Date): string {
@@ -101,57 +119,101 @@ export function sumToWords(amount: number): string {
   return words[0].toUpperCase() + words.slice(1);
 }
 
-export function requiredHeaders(row: ContractRow): string[] {
-  const base = [
-    "Маркировка", "Дата договора", "Номер", "Клиент (полное название)", "Канал",
-    "Дата публикации", "Срок размещения (дней)", "Стоимость", "НДС",
-    "Тип исполнителя", "Исполнитель (полное название)", "Исполнитель (кратко)", "ИНН исполнителя",
-  ];
-  if (row["Маркировка"] === "Да") {
-    base.push("Проект", "Клиент (краткое название)", "ИНН клиента", "ОГРН клиента", "Кто передаёт данные в ОРД");
+export function requiredHeaders(row: ContractRow, template = selectTemplate(row)): string[] {
+  const type = normalizeExecutorType(value(row, "Тип исполнителя"));
+  const base = template.legacy ? ["Маркировка", "Тип исполнителя"] : [documentType, documentKind, customerType, "Тип исполнителя"];
+  base.push("Дата договора", ...(template.kind === "contract" ? ["Номер"] : ["Номер договора", "Номер приложения", "Дата приложения"]));
+  base.push("Исполнитель (полное название)", "Исполнитель (кратко)");
+  if (type === "ООО") base.push(...signerFields);
+  if (template.kind === "contract") {
+    base.push("ИНН исполнителя");
+    if (type === "ИП") base.push("ОГРНИП исполнителя");
+    if (!template.legacy) {
+      base.push("Адрес исполнителя");
+      if (type === "ООО") base.push("ОГРН исполнителя", "КПП исполнителя");
+      if (requiresPassport(row, template)) base.push(passportField);
+      if (bankFields.some((field) => value(row, field)) || (!template.advertising && value(row, "ИНН банка исполнителя"))) base.push(...bankFields);
+    }
   }
-  if (row["Тип исполнителя"] === "ИП") {
-    base.push("ОГРНИП исполнителя");
+  base.push("Канал", "Дата публикации", "Срок размещения (дней)", "Стоимость", "НДС");
+  if (template.legacy || template.advertising) base.push("Клиент (полное название)");
+  if (template.advertising) {
+    if (!template.legacy) base.push("Ссылка на канал");
+    base.push("Проект", "Клиент (краткое название)", "ИНН клиента", "ОГРН клиента", "Кто передаёт данные в ОРД");
   }
   return base;
 }
 
-export function validateRow(row: ContractRow): string[] {
-  const errors: string[] = [];
-  for (const header of requiredHeaders(row)) {
-    if (!row[header]?.trim()) errors.push(`нет поля «${header}»`);
+export function activeFields(row: ContractRow, template = selectTemplate(row)): string[] {
+  const fields = [...requiredHeaders(row, template), "Ссылка на канал", ...contactFields];
+  if (template.legacy || template.advertising) fields.push("Дата окончания размещения");
+  if (template.kind === "contract") {
+    fields.push("Адрес исполнителя", ...bankFields);
+    if (!template.advertising && !template.legacy) fields.push("ИНН банка исполнителя");
   }
-  const vat = row["НДС"] ?? "";
-  const isIp = row["Тип исполнителя"] === "ИП";
-  if (isIp && vat === "НДС не облагается (НПД)") errors.push("ИП не может применять НПД");
-  if (!isIp && row["Тип исполнителя"] && vat !== "НДС не облагается (НПД)") {
-    errors.push("Самозанятый применяет только «НДС не облагается (НПД)»");
-  }
-  for (const field of ["Дата договора", "Дата публикации", "Дата окончания размещения"]) {
-    if (row[field]?.trim()) {
-      try {
-        parseDate(row[field]);
-      } catch (e) {
-        errors.push((e as Error).message);
-      }
-    }
-  }
-  return errors;
+  return [...new Set(fields)];
 }
 
-export function templateData(row: ContractRow): Record<string, string> {
-  const contractDate = parseDate(row["Дата договора"]);
-  const placementDate = parseDate(row["Дата публикации"]);
-  const price = Number(String(row["Стоимость"]).replace(/[\s ]/g, "").replace(",", "."));
-  if (!Number.isFinite(price)) throw new Error(`Некорректная стоимость: "${row["Стоимость"]}"`);
+const priceNumber = (price: string) => Number(price.replace(/\s/g, "").replace(",", "."));
+const unlimited = (row: ContractRow, template: Template) =>
+  !template.legacy && template.advertising && value(row, "Срок размещения (дней)").toLowerCase() === "бессрочно";
 
-  const days = Number(row["Срок размещения (дней)"]);
-  const endDate = row["Дата окончания размещения"]?.trim()
-    ? parseDate(row["Дата окончания размещения"])
-    : new Date(placementDate.getTime() + days * 86_400_000);
+export function fieldError(row: ContractRow, field: string, template = selectTemplate(row)): string | undefined {
+  const text = value(row, field);
+  if (!text) return requiredHeaders(row, template).includes(field) ? `нет поля «${field}»` : undefined;
+  if (dateFields.includes(field)) {
+    try {
+      parseDate(text);
+    } catch (e) {
+      return (e as Error).message;
+    }
+    if (field === "Дата окончания размещения" && unlimited(row, template)) return "Для бессрочного размещения очистите дату окончания";
+  }
+  if (field === "Тип исполнителя" && template.legacy && !["ИП", "СЗ"].includes(normalizeExecutorType(text))) {
+    return "Для старого шаблона укажите исполнителя ИП или СЗ";
+  }
+  if (field === "НДС") {
+    const sz = normalizeExecutorType(value(row, "Тип исполнителя")) === "СЗ";
+    if (sz && text !== "НДС не облагается (НПД)") return "Самозанятый применяет только «НДС не облагается (НПД)»";
+    if (!sz && text !== "НДС не облагается (УСН)" && !/^Включая НДС \d{1,2}(?:[,.]\d+)?%$/.test(text)
+        && !(template.legacy && text === "Включая НДС")) return "НДС: укажите «НДС не облагается (УСН)» или «Включая НДС <ставка>%»";
+  }
+  if (field === "Стоимость") {
+    const price = priceNumber(text);
+    if (!Number.isInteger(price) || price < 0 || price >= 1_000_000_000) return "Введите стоимость целым числом в рублях (от 0 до 999 999 999)";
+  }
+  if (field === "Срок размещения (дней)" && !unlimited(row, template) && (!/^\d+$/.test(text) || +text < 1 || +text > 365_000)) {
+    return "Срок размещения должен быть положительным целым числом дней" + (!template.legacy && template.advertising ? " или «бессрочно»" : "");
+  }
+  if (field === "Кто передаёт данные в ОРД" && !["Заказчик", "Исполнитель"].includes(text)) return "Для ОРД укажите «Заказчик» или «Исполнитель»";
+}
 
-  const vat = row["НДС"] ?? "";
-  const vatMatch = vat.match(/(\d+)\s*%/);
+export function validateRow(row: ContractRow): string[] {
+  try {
+    const template = selectTemplate(row);
+    return activeFields(row, template).flatMap((field) => fieldError(row, field, template) ?? []);
+  } catch (e) {
+    return [(e as Error).message];
+  }
+}
+
+export function templateData(row: ContractRow, template = selectTemplate(row)): Record<string, string> {
+  const read = (field: string) => value(row, field);
+  const contractDate = parseDate(read("Дата договора"));
+  const appendix = template.kind === "appendix";
+  const applicationDate = appendix ? parseDate(read("Дата приложения")) : contractDate;
+  const placementDate = parseDate(read("Дата публикации"));
+  const price = priceNumber(read("Стоимость"));
+  const days = Number(read("Срок размещения (дней)"));
+  const indefinite = unlimited(row, template);
+  const explicitEnd = template.legacy || template.advertising ? read("Дата окончания размещения") : "";
+  const endDate = explicitEnd ? parseDate(explicitEnd) : new Date(placementDate);
+  if (!explicitEnd && !indefinite) endDate.setDate(endDate.getDate() + days);
+  const placementEndDate = indefinite ? "" : formatDate(endDate);
+  const placementDuration = indefinite ? "бессрочно" : `${days} ${plural(days, ["день", "дня", "дней"])}`;
+
+  const vat = read("НДС");
+  const vatMatch = vat.match(/(\d+(?:[,.]\d+)?)\s*%/);
   const vatClause = vat.includes("НПД")
     ? "не облагается НДС в связи с применением Исполнителем налога на профессиональный доход (НПД) в соответствии с ФЗ № 422-ФЗ от 27.11.2018 г. Исполнитель обязуется предоставить Заказчику чек в день получения оплаты от Заказчика по Договору."
     : vat.includes("Включая")
@@ -160,7 +222,8 @@ export function templateData(row: ContractRow): Record<string, string> {
         : "включает НДС."
       : "не облагается НДС в связи с применением Исполнителем упрощенной системы налогообложения (согласно статье 346.11 НК РФ).";
 
-  const isIp = row["Тип исполнителя"] === "ИП";
+  const type = normalizeExecutorType(read("Тип исполнителя"));
+  const isIp = type === "ИП";
   const requisitesLines = [
     row["Исполнитель (полное название)"] ?? "",
     row["Адрес исполнителя"] ? `Адрес: ${row["Адрес исполнителя"]}` : "",
@@ -175,15 +238,21 @@ export function templateData(row: ContractRow): Record<string, string> {
     row["Расчётный счёт"] ? `к/с ${row["Корр. счёт"]}` : "",
   ].filter(Boolean);
 
-  const executorNameOnly = (row["Исполнитель (полное название)"] ?? "")
-    .replace(/^Индивидуальный предприниматель\s+/i, "")
-    .replace(/^ИП\s+/i, "")
-    .trim();
-
-  const contractNumber = `${compactDate(contractDate)}-${row["Номер"].trim()}`;
+  const fullName = read("Исполнитель (полное название)");
+  const executorNameOnly = fullName.replace(/^(?:Индивидуальный предприниматель|ИП|СЗ|Самозанятый|Самозанятая)\s+/i, "");
+  const executorCompanyName = fullName.replace(/^(?:Общество с ограниченной ответственностью|ООО|ЮЛ)(?=\s|[«"]|$)\s*/i, "")
+    .replace(/^(?:«(.*)»|"(.*)")$/, (_, a, b) => a ?? b).trim();
+  const executorCompanyQuoted = `«${executorCompanyName}»`;
+  const contractNumber = appendix ? read("Номер договора") : `${compactDate(contractDate)}-${read("Номер")}`;
+  const channelName = read("Канал");
+  const channelUrl = read("Ссылка на канал");
+  const channelLinkSuffix = channelUrl ? ` (${channelUrl})` : "";
+  const phone = formatPhone(read("Телефон исполнителя"));
 
   return {
     contractNumber,
+    applicationNumber: appendix ? read("Номер приложения") : "1",
+    applicationDateWords: formatDateWords(applicationDate),
     contractDateWords: formatDateWords(contractDate),
     contractDateFormatted: formatDate(contractDate),
     contractDay: String(contractDate.getDate()),
@@ -193,12 +262,15 @@ export function templateData(row: ContractRow): Record<string, string> {
     clientShort: row["Клиент (краткое название)"] ?? "",
     clientInn: row["ИНН клиента"] ?? "",
     clientOgrn: row["ОГРН клиента"] ?? "",
-    channelName: row["Канал"] ?? "",
-    channelUrl: row["Ссылка на канал"] ?? "",
+    channelName,
+    channelUrl,
+    channelLinkSuffix,
+    channelDisplay: `${channelName}${channelLinkSuffix}`,
     placementDate: formatDate(placementDate),
-    placementEndDate: formatDate(endDate),
-    placementDays: String(days),
-    placementPeriod: `с ${formatDate(placementDate)} по ${formatDate(endDate)} / ${days} дней`,
+    placementEndDate,
+    placementDays: indefinite ? "" : String(days),
+    placementDuration,
+    placementPeriod: indefinite ? placementDuration : `с ${formatDate(placementDate)} по ${placementEndDate} / ${placementDuration}`,
     price: price.toLocaleString("ru-RU"),
     priceWords: sumToWords(price),
     vat,
@@ -217,9 +289,24 @@ export function templateData(row: ContractRow): Record<string, string> {
     executorEmail: row["E-mail исполнителя"] ?? "",
     executorMessenger: row["Мессенджер исполнителя"] ?? "",
     executorRequisites: requisitesLines.join("\n"),
-    executorPhone: formatPhone(row["Телефон исполнителя"] ?? ""),
-    executorRole: isIp ? "Индивидуальный предприниматель" : "Самозанятый",
+    executorPhone: phone,
+    executorRole: isIp ? "Индивидуальный предприниматель" : type === "ООО" ? "ООО" : "Самозанятый",
     executorNameOnly,
+    executorCompanyName: executorCompanyQuoted,
+    executorCompanyFull: `Общество с ограниченной ответственностью ${executorCompanyQuoted}`,
+    executorSignerTitle: read(signerFields[0]),
+    executorRepresentative: read(signerFields[1]),
+    executorAuthority: read(signerFields[2]),
+    executorOgrn: read("ОГРН исполнителя"),
+    executorKpp: read("КПП исполнителя"),
+    executorPassport: read(passportField),
+    executorBankInnOrDash: read("ИНН банка исполнителя") || "—",
+    executorBankNameOrDash: read("Банк исполнителя") || "—",
+    executorAccountOrDash: read("Расчётный счёт") || "—",
+    executorCorrAccountOrDash: read("Корр. счёт") || "—",
+    executorBikOrDash: read("БИК") || "—",
+    executorEmailOrDash: read("E-mail исполнителя") || "—",
+    executorPhoneOrDash: phone || "—",
   };
 }
 

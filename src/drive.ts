@@ -12,12 +12,12 @@ oauth2.setCredentials({ refresh_token: config.googleRefreshToken });
 export const drive = google.drive({ version: "v3", auth: oauth2 });
 export const sheetsApi = google.sheets({ version: "v4", auth: oauth2 });
 
-export async function createDocInDrive(docx: Buffer, fileName: string): Promise<{ fileId: string; url: string }> {
+export async function createDocInDrive(docx: Buffer, fileName: string, privateDocument: boolean): Promise<{ fileId: string; url: string }> {
   const uploaded = await drive.files.create({
     requestBody: {
       name: fileName,
       mimeType: "application/vnd.google-apps.document",
-      parents: config.driveFolderId ? [config.driveFolderId] : undefined,
+      parents: config.driveFolderId && !privateDocument ? [config.driveFolderId] : undefined,
     },
     media: {
       mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -27,10 +27,12 @@ export async function createDocInDrive(docx: Buffer, fileName: string): Promise<
   });
   const fileId = uploaded.data.id!;
 
-  await drive.permissions.create({
-    fileId,
-    requestBody: { type: "anyone", role: "writer" },
-  });
+  if (!privateDocument) {
+    await drive.permissions.create({
+      fileId,
+      requestBody: { type: "anyone", role: "writer" },
+    });
+  }
 
   return {
     fileId,

@@ -1,4 +1,4 @@
-import { headers, type ContractRow } from "./contractData";
+import { activeFields, requiredHeaders, type ContractRow } from "./contractData";
 import { config } from "./config";
 import { sheetsApi } from "./drive";
 
@@ -13,31 +13,27 @@ function columnLetter(index: number): string {
   return letter;
 }
 
-const range = (cell: string) => `'${config.sheetName}'!${cell}`;
+const range = (cell: string) => `'${config.sheetName.replace(/'/g, "''")}'!${cell}`;
+const headerNames = (cells: unknown[] = []) => cells.map((cell) => String(cell).trim());
+
+async function readHeaders(): Promise<string[]> {
+  const res = await sheetsApi.spreadsheets.values.get({ spreadsheetId: config.spreadsheetId, range: range("1:1") });
+  return headerNames(res.data.values?.[0]);
+}
 
 export async function readRow(rowNumber: number): Promise<ContractRow> {
-  const lastCol = columnLetter(headers.length - 1);
-  const res = await sheetsApi.spreadsheets.values.get({
+  const res = await sheetsApi.spreadsheets.values.batchGet({
     spreadsheetId: config.spreadsheetId,
-    range: range(`A1:${lastCol}${rowNumber}`),
+    ranges: [range("1:1"), range(`${rowNumber}:${rowNumber}`)],
   });
-  const values = res.data.values ?? [];
-  const sheetHeaders = (values[0] ?? []).map(String);
-  const rowValues = (values[rowNumber - 1] ?? []).map(String);
-
-  const row: ContractRow = {};
-  sheetHeaders.forEach((header, i) => {
-    row[header] = rowValues[i] ?? "";
-  });
-  return row;
+  const [headerRange, rowRange] = res.data.valueRanges ?? [];
+  const sheetHeaders = headerNames(headerRange?.values?.[0]);
+  const cells = rowRange?.values?.[0] ?? [];
+  return Object.fromEntries(sheetHeaders.flatMap((header, i) => header ? [[header, String(cells[i] ?? "")]] : []));
 }
 
 export async function writeResult(rowNumber: number, status: string, fileUrl: string): Promise<void> {
-  const headerRes = await sheetsApi.spreadsheets.values.get({
-    spreadsheetId: config.spreadsheetId,
-    range: range("A1:AZ1"),
-  });
-  const sheetHeaders = (headerRes.data.values?.[0] ?? []).map(String);
+  const sheetHeaders = await readHeaders();
 
   const updates: { range: string; values: string[][] }[] = [];
   for (const [header, value] of [["Статус", status], ["Ссылка на файл", fileUrl]] as const) {
@@ -52,21 +48,21 @@ export async function writeResult(rowNumber: number, status: string, fileUrl: st
 }
 
 export async function appendRow(row: ContractRow): Promise<number> {
-  const lastCol = columnLetter(headers.length - 1);
-  const res = await sheetsApi.spreadsheets.values.get({
-    spreadsheetId: config.spreadsheetId,
-    range: range(`A1:${lastCol}1`),
-  });
-  const sheetHeaders = (res.data.values?.[0] ?? []).map(String);
+  const sheetHeaders = await readHeaders();
+  const required = new Set([
+    ...requiredHeaders(row), ...activeFields(row).filter((h) => row[h]?.trim()), "Статус", "Ссылка на файл",
+  ]);
+  const missing = [...required].filter((header) => !sheetHeaders.includes(header));
+  if (missing.length) throw new Error(`Добавьте в таблицу колонки: ${missing.join(", ")}`);
   const values = sheetHeaders.map((h) => row[h] ?? "");
 
   const appended = await sheetsApi.spreadsheets.values.append({
     spreadsheetId: config.spreadsheetId,
-    range: range(`A1:${lastCol}1`),
+    range: range(`A1:${columnLetter(sheetHeaders.length - 1)}1`),
     valueInputOption: "RAW",
     requestBody: { values: [values] },
   });
-  const updatedRange = appended.data.updates?.updatedRange ?? "";
-  const match = updatedRange.match(/(\d+)$/);
-  return match ? Number(match[1]) : -1;
+  const match = appended.data.updates?.updatedRange?.match(/(\d+)$/);
+  if (!match) throw new Error("Google Sheets не вернул номер добавленной строки");
+  return Number(match[1]);
 }

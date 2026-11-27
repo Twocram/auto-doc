@@ -1,19 +1,39 @@
 import Docxtemplater from "docxtemplater";
 import PizZip from "pizzip";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { templateData, validateRow, type ContractRow } from "./contractData";
+import { documentTitle, requiresPassport, selectTemplate } from "./templates";
 
-export function renderDocx(templatePath: string, row: ContractRow): Buffer {
+export function prepareDocument(row: ContractRow): { docx: Buffer; fileName: string; privateDocument: boolean } {
   const errors = validateRow(row);
   if (errors.length) throw new Error(`Ошибка: ${errors.join("; ")}`);
 
-  const zip = new PizZip(readFileSync(templatePath));
-  const doc = new Docxtemplater(zip, { paragraphLoop: true, linebreaks: true });
-  doc.render(templateData(row));
+  const template = selectTemplate(row);
+  const data = templateData(row, template);
+  const directory = process.env.AUTO_DOC_V2_TEMPLATE_DIR;
+  const path = directory && !template.legacy ? join(directory, basename(template.path)) : template.path;
+  const zip = new PizZip(readFileSync(path));
+  const doc = new Docxtemplater(zip, {
+    paragraphLoop: true,
+    linebreaks: true,
+    nullGetter: (part) => { throw new Error(`Нет значения для поля шаблона {${part.value}}`); },
+  });
+  doc.render(data);
   const outZip = doc.getZip();
-  const xml = outZip.file("word/document.xml")!.asText().replace(/<w:highlight[^/]*\/>/g, "");
+  const xml = outZip.file("word/document.xml")!.asText()
+    .replace(/<w:(?:highlight|commentRangeStart|commentRangeEnd|commentReference)\b[^>]*\/>/g, "");
   outZip.file("word/document.xml", xml);
-  return outZip.generate({ type: "nodebuffer" });
+  for (const file of outZip.file(/^word\/comments\w*\.xml$/)) outZip.remove(file.name);
+  for (const part of ["word/_rels/document.xml.rels", "[Content_Types].xml"]) {
+    const file = outZip.file(part);
+    if (file) outZip.file(part, file.asText().replace(/<(?:Relationship|Override)\b[^>]*"(?:[^"<>]*\/)?comments\w*\.xml"[^>]*\/>/g, ""));
+  }
+  return {
+    docx: outZip.generate({ type: "nodebuffer" }),
+    fileName: documentTitle(data, template),
+    privateDocument: requiresPassport(row, template),
+  };
 }
 
 if (import.meta.main) {
@@ -50,7 +70,8 @@ if (import.meta.main) {
     "Статус": "Черновик",
     "Ссылка на файл": "",
   };
-  const out = renderDocx("templates/marked.docx", sample);
-  writeFileSync("out/test.docx", out);
-  console.log("written out/test.docx", out.length, "bytes");
+  const { docx } = prepareDocument(sample);
+  mkdirSync("out", { recursive: true });
+  writeFileSync("out/test.docx", docx);
+  console.log("written out/test.docx", docx.length, "bytes");
 }

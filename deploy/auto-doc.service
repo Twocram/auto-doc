@@ -1,0 +1,29 @@
+[Unit]
+Description=auto-doc Telegram bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=auto-doc
+Group=auto-doc
+SupplementaryGroups=auto-doc-data
+WorkingDirectory=/opt/auto-doc/current
+Environment=NODE_ENV=production
+Environment=HTTP_HOST=127.0.0.1 PORT=3100 AUTO_DOC_V2_TEMPLATE_DIR=/etc/auto-doc/templates
+EnvironmentFile=/etc/auto-doc/app.env
+ExecStart=/usr/local/lib/auto-doc/bun src/index.ts
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
